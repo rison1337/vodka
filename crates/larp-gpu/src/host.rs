@@ -14442,7 +14442,10 @@ impl Host {
             {
                 let h = crate::dlssfg::record_sl_hudless(list, texture, size, format);
                 if let Some(ref tex) = h {
-                    copy.hold(Box::new(tex.clone()));
+                    // Keep the D3D12 resource alive for this list. Streamline holds the
+                    // pool slot across presents; an idle list can outlive that lease.
+                    // All writes to the slot are ordered on the presenting queue.
+                    copy.keep(tex.as_ref());
                 }
                 h
             } else {
