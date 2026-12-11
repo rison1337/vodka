@@ -98,13 +98,26 @@ const GROUP_DIM: u32 = 8;
 /// Keep 32 dispatches in flight as before. Three SRVs and one UAV per dispatch.
 const VIEWS: u32 = 128;
 
-static LAST_SCROLL: AtomicU64 = AtomicU64::new(0);
+// The conversation continues to coast after releasing the stick. Express
+// this window in real time so it also covers higher frame rates.
+const COAST_MS: u64 = 450;
+static LAST_SCROLL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn clock_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn scrolling(now: u64, last: u64) -> bool {
+    last != 0 && now.saturating_sub(last) <= COAST_MS
+}
+
 static LAST_PHONE: AtomicU64 = AtomicU64::new(0);
 
 /// The title scrolls with the right stick, including emulated pad input.
 pub fn note_scroll_axis(y: f32) {
     if y.abs() > 0.2 {
-        LAST_SCROLL.store(crate::frame::current(), Relaxed);
+        LAST_SCROLL_MS.store(clock_ms(), Relaxed);
     }
 }
 
@@ -127,9 +140,9 @@ pub(crate) struct Scroll {
 impl Scroll {
     pub(crate) fn for_frame(color: *mut c_void, depth: *mut c_void, render: [u32; 2], jitter: [f32; 2]) -> Option<Self> {
         let frame = crate::frame::current();
-        // The UI texture can be drawn on the previous frame. Allow the last
-        // scroll update to reach the world render after the stick is released.
-        if frame < 4 || frame.abs_diff(LAST_PHONE.load(Relaxed)) > 1 || frame.abs_diff(LAST_SCROLL.load(Relaxed)) > 3 {
+        // Frame waits can advance twice between the UI draw and DLSS.
+        let draw_age = frame.abs_diff(LAST_PHONE.load(Relaxed));
+        if frame < 4 || draw_age > 3 || !scrolling(clock_ms(), LAST_SCROLL_MS.load(Relaxed)) {
             return None;
         }
         // SAFETY: the same live SRVs passed to NGX by this dispatch.
@@ -269,7 +282,7 @@ bool on_display(int2 q) {
     float z = g_depth[mid];
     float2 lo = float2(g_depth[mid-x], g_depth[mid-y]);
     float2 hi = float2(g_depth[mid+x], g_depth[mid+y]);
-    float tolerance = z * 0.000005;
+    float tolerance = z * 0.000012;
     if (z <= 0 || any(abs(hi + lo - 2*z) > tolerance)) return false;
     float2 gradient = (hi - lo) / (2.0 * step);
     float plane = z + dot(float2(q - mid), gradient);
@@ -301,8 +314,21 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float4 center = load_clamped(pos);
     if (g_scrolling != 0) {
         float2 uv = (float2(pos) + 0.5) / float2(g_width, g_height);
-        float2 coord = uv * g_render - 0.5 - g_jitter;
-        if (all(coord >= 1) && all(coord < float2(g_render)-2) && on_display(int2(round(coord)))) {
+        // A positive projection offset puts the current color sample at
+        // +jitter in the input grid. Use the same offset for color and depth.
+        float2 coord = uv * g_render - 0.5 + g_jitter;
+        // Preserve the temporal result on the bezel and stationary title
+        // bar. Probe towards the top along the inclined display, with a
+        // narrower inset at the sides and bottom to avoid mixing the bezel
+        // into the reconstructed color.
+        int2 q = int2(round(coord));
+        int pad = max(4, int(g_render.y / 120));
+        int height = int(round(g_render.y * 0.055));
+        int2 top = int2(round(0.155 * height), -height);
+        if (all(q >= int2(pad, height)) && all(q < int2(g_render) - pad - 2)
+            && q.x + top.x < int(g_render.x) - 2 && on_display(q)
+            && on_display(q + top) && on_display(q + int2(pad, 0))
+            && on_display(q - int2(pad, 0)) && on_display(q + int2(0, pad))) {
             g_dst[pos] = float4(display_color(coord), center.a);
             return;
         }
@@ -718,6 +744,15 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn phone_scroll_covers_inertia_and_expires() {
+        assert!(!super::scrolling(1, 0));
+        assert!(super::scrolling(1000, 1000));
+        assert!(super::scrolling(1300, 1000));
+        assert!(super::scrolling(1000 + super::COAST_MS, 1000));
+        assert!(!super::scrolling(1001 + super::COAST_MS, 1000));
+    }
+
     use super::*;
 
     #[test]
